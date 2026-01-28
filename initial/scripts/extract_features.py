@@ -4,6 +4,29 @@ import glob
 import os
 from typing import TypedDict, List, Dict, Any, Tuple
 from pathlib import Path
+from scapy.all import rdpcap, IP, TCP, UDP
+
+# CONFIG
+WINDOW_SIZE = 100 # packets per window
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
+PARSED_PACKETS_DIR = PROJECT_ROOT / "initial/parsed_packets"
+CAPTURES_DIR = PROJECT_ROOT / "initial/captures"
+FILE_CONFIG = [
+  # WEB BROWSING (TCP)
+  { "file": "web_train.pcapng", "label": "web_browsing", "group": 0 }, 
+  { "file": "web_test.pcapng", "label": "web_browsing", "group": 1 },
+  
+  # VIDEO STREAMING (Mixed TPC/UDP)
+  { "file": "youtube_video_train.pcapng", "label": "video_streaming", "group": 0 }, # Youtube 
+  { "file": "twitch_video_test.pcapng", "label":"video_streaming", "group": 1 }, # Twitch
+  
+  # VoIP (Constant Stream, UDP)
+  { "file": "voip_train.pcapng", "label": "voip", "group": 0 }, # Google Meet
+  { "file": "voip_test.pcapng", "label": "voip", "group": 1 }, # Microsoft Teams (Web and Desktop app)
+  
+  # GAMING (Valorant, UDP)
+  { "file": "valorant_active_gameplay.pcapng", "label": "valorant", "group": 0 }, 
+]
 
 class FlowFeatures(TypedDict):
   mean_packet_size: float
@@ -17,114 +40,164 @@ class FlowFeatures(TypedDict):
   flow_duration: float
   packet_count: int
   protocol: int
+  large_packet_ratio: float 
+  burst_density: float
+  mean_burst_time: float
+  std_burst_time: float
   label: str
 
-PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
-PARSED_PACKETS_DIR = PROJECT_ROOT / "initial/parsed_packets"
-
-def calculate_flows_features(df: pd.DataFrame, label:str) -> pd.DataFrame:
-  """Calculate flow features from packet-level DataFrame."""
-
-  # Group by 5-tuple: Source IP, Destination IP, Source Port, Destination Port, Protocol
-  groups: Any = df.groupby(['Source IP', 'Destination IP', 'Source Port', 'Destination Port', 'Protocol'])
-  flow_data: List[FlowFeatures] = []
+def calculate_advanced_features(iat: np.ndarray, sizes: np.ndarray) -> Dict[str, float]:
+  """
+  Extracts Burst and Silence metrics.
+  """
   
-  for name, group in groups:
-    # Group is a dataframe, name is a tuple of the grouping keys
-    
-    # Skip small flows (ghost flows/failed handshakes)
-    
-    if len(group) < 10:
-      continue
-    
-    # Extract columns as typed numpy arrays
-    sizes: np.ndarray = group["Length"].values    
-    
-    # Calculate packet size features
-    mean_size: float = float(np.mean(sizes))
-    std_size: float = float(np.std(sizes))
-    min_size: float = float(np.min(sizes))
-    max_size: float = float(np.max(sizes))
-    total_bytes: int = int(np.sum(sizes))
-    
-    # Calculate Inter-Arrival Time (IAT) features
-    times: np.ndarray = group["Timestamp"].values
-    times.sort()
-    
-    iat: np.ndarray = np.diff(times)
-    
-    mean_iat: float = 0.0
-    std_iat: float = 0.0
-    max_iat: float = 0.0
-    duration: float = 0.0
-    
-    if len(iat) > 0:
-      mean_iat = float(np.mean(iat))
-      std_iat = float(np.std(iat))
-      max_iat = float(np.max(iat))
-      duration = float(times[-1] - times[0])  
-      
-    # Protocol Enconding (Safe Parsing)
-    # name is a tuple: (src_ip, dst_ip, src_port, dst_port, protocol)
+  if len(iat) == 0:
+    return {k: 0.0 for k in ["burst_density", "mean_burst_time", "std_burst_time", "mean_idle_time", "std_idle_time", "idle_ratio"]}
 
-    proto_str: str = str(name[4])
-    proto_map: Dict[str, int] = {
-      "TCP": 0,
-      "UDP": 1,
-      "OTHER": 2
-    }    
-    proto_code: int = proto_map.get(proto_str, 2)
+  # --- DYNAMIC THRESHOLDING ---
+  # Critical Fix: 'Silence' is relative to the flow's speed.
+  # Formula: Mean IAT + 2 Standard Deviations (Chebyshev's inequality adaptation)
+  # Minimum floor: 0.05s (50ms) to prevent noise in fast streams.
+  threshold = max(np.mean(iat) + 2 * np.std(iat), 0.05)
+
+  idle_indices = np.where(iat > threshold)[0]
+  
+  # Silence Stats (The "Video vs Web" discriminator)
+  if len(idle_indices) > 0:
+    idle_times = iat[idle_indices]
+    mean_idle = float(np.mean(idle_times))
+    std_idle = float(np.std(idle_times)) # Video has regular silence (low std), Web is random (high std)
+    total_idle_time = np.sum(idle_times)
+  else:
+    mean_idle = 0.0
+    std_idle = 0.0
+    total_idle_time = 0.0
+
+  # Active Stats
+  total_time = np.sum(iat)
+  total_active_time = total_time - total_idle_time
+  
+  # Burst Density: Bytes per ACTIVE second.
+  # Differentiates "Heavy" Video from "Light" VoIP.
+  burst_density = float(np.sum(sizes)) / (total_active_time + 1e-6)
+  
+  return {
+    "burst_density": burst_density,
+    "mean_burst_time": total_active_time / (len(idle_indices) + 1),
+    "std_burst_time": 0.0, # Skipped for performance
+    "mean_idle_time": mean_idle,
+    "std_idle_time": std_idle, 
+    "idle_ratio": total_idle_time / (total_time + 1e-6)
+  }
+  
+def process_pcap(file_path: str, label: str, group_id: int):
+    print(f"Path: {file_path}")
+    print(f"Processing {os.path.basename(file_path)}...")
+    if not os.path.exists(file_path):
+        print(f"  [ERROR] File not found: {file_path}")
+        return []
+
+    try:
+        packets = rdpcap(file_path)
+    except Exception as e:
+        print(f"  [CRITICAL] Scapy Error: {e}")
+        return []
+
+    # Filter for IP packets only
+    ip_packets = [p for p in packets if IP in p]
+    if not ip_packets:
+        print(f"  [WARNING] No IP packets in {file_path}")
+        return []
+
+    # Sort by time to ensure windowing is chronological
+    ip_packets.sort(key=lambda x: x.time)
     
+    flow_data = []
+    total_packets = len(ip_packets)
     
-    # Build the feature object (typed checked)
-    feature_row: FlowFeatures = {
-      'mean_packet_size': mean_size,
-      'std_packet_size': std_size,
-      'min_packet_size': min_size,
-      'max_packet_size': max_size,
-      'total_bytes': total_bytes,
-      'mean_iat': mean_iat,
-      'std_iat': std_iat, 
-      'max_iat': max_iat,
-      'flow_duration': duration,
-      'packet_count': len(group),
-      'protocol': proto_code,
-      'label': label
-    }
-    
-    flow_data.append(feature_row)
-    
-  return pd.DataFrame(flow_data)
-    
-    
+    for i in range(0, total_packets, WINDOW_SIZE):
+        window = ip_packets[i : i + WINDOW_SIZE]
+        if len(window) < 10: # Drop tiny tail windows
+            continue
+            
+        # Extract Raw Data
+        timestamps = np.array([float(p.time) for p in window])
+        sizes = np.array([len(p) for p in window])
+        
+        # 5-Tuple Info (Majority Vote)
+        proto = window[0].proto if hasattr(window[0], 'proto') else 0
+        
+        # Derived Features
+        iat = np.diff(timestamps)
+        
+        # Basic Stats
+        mean_size = float(np.mean(sizes))
+        std_size = float(np.std(sizes))
+        
+        # Time Stats
+        duration = timestamps[-1] - timestamps[0]
+        if len(iat) > 0:
+            mean_iat = float(np.mean(iat))
+            std_iat = float(np.std(iat))
+        else:
+            mean_iat, std_iat = 0.0, 0.0
+
+        # Advanced Stats (The Thesis Features)
+        adv_stats = calculate_advanced_features(iat, sizes)
+        
+        row = {
+            "label": label,
+            "group_id": group_id,       # PREVENTS LEAKAGE
+            "protocol_l4": proto,       # 6=TCP, 17=UDP
+            "mean_packet_size": mean_size,
+            "std_packet_size": std_size,
+            "mean_iat": mean_iat,
+            "std_iat": std_iat,
+            "flow_duration": duration,
+            "packet_count": len(window),
+            "burst_density": adv_stats["burst_density"],
+            "mean_idle_time": adv_stats["mean_idle_time"],
+            "std_idle_time": adv_stats["std_idle_time"],
+            "idle_ratio": adv_stats["idle_ratio"]
+        }
+        flow_data.append(row)
+        
+    print(f"  -> Extracted {len(flow_data)} windows.")
+    return flow_data  
+ 
 # EXECUTION 
 if __name__ == "__main__":
-  files_to_process: List[Tuple[str, str]] = [
-    ("voip_call.csv", "voip_call"),
-    ("web_browsing.csv", "web_browsing"),
-    ("video_streaming_1080p.csv", "video_streaming_1080p"),
-  ]
-
-  all_flows: List[pd.DataFrame] = []
+  all_data = []
   
-  for file_name, label in files_to_process:
-    file_path: Path = PARSED_PACKETS_DIR / file_name
+  # 1. Setup Directory
+  
+  # 2. Process Files
+  for config in FILE_CONFIG:
+    full_path = os.path.join(CAPTURES_DIR, config["file"])
+    print(f"CONFIG: {full_path}")
     
-    if os.path.exists(file_path):
-      print(f"Processing file: {file_path} with label: {label}")
-      raw_df: pd.DataFrame = pd.read_csv(file_path)
-      flow_features_df: pd.DataFrame = calculate_flows_features(raw_df, label)
-      all_flows.append(flow_features_df)
-      print(f" -> Extracted {len(flow_features_df)} flows from {file_path}")
-    else: 
-      print(f"File not found: {file_path}")
+    # Fallback: Check current directory if 'captures' folder is missing
+    if not os.path.exists(full_path):
+      full_path = config['file']
       
-    if all_flows:
-      final_df: pd.DataFrame = pd.concat(all_flows, ignore_index=True)
-      
-      output_path: Path = PROJECT_ROOT / "initial/flow_features/final_dataset.csv"
-      final_df.to_csv(output_path, index=False)
-      print(f"Saving final dataset with {len(final_df)} flows to {output_path}")
-      print(f"\n SUCCESSFULLY EXTRACTED FLOW FEATURES DATASET. READY FOR MODELING. \n")
-    else: 
-      print("No flow features extracted from any files.")
+    rows = process_pcap(full_path, config["label"], config["group"])
+    all_data.extend(rows)
+    
+  # 3. Save to CSV
+  if all_data:
+    df = pd.DataFrame(all_data)
+    output_path = os.path.join(PROJECT_ROOT, "initial", "flow_features", "final_dataset.csv")
+    df.to_csv(output_path, index=False)
+    
+    print("\n --- FINAL DATASET REPORT --- \n")
+    print(f"Total samples: {len(df)}")
+    print("\nClass Distribution by Group (Leakage Check): ")
+    print(df.groupby(['label', 'group_id']).size()) 
+    print("\nClass Distribution: ")
+    print(df.groupby('label').size())
+    print("\n\n")
+    df.head()
+    df.info()
+    print(f"\nSaved to: {output_path}")
+  else: 
+    print("\n[ERROR] No data extracted. Check file paths.")
